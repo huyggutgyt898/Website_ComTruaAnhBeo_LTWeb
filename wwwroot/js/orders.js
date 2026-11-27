@@ -1153,6 +1153,7 @@ async function completeSimulatedDelivery(orderId, simulation) {
 
     Object.assign(currentOrder, {
       status: result.status,
+      isPaid: result.isPaid,
       deliveryStatus: "Đã giao hàng (mô phỏng)",
       driver: null,
       trackingUrl: null,

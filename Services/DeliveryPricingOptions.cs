@@ -13,7 +13,7 @@ public sealed class LalamoveOptions
 public sealed class OpenRouteServiceOptions
 {
     public string ApiKey { get; set; } = "";
-    public string BaseUrl { get; set; } = "https://api.openrouteservice.org";
+    public string BaseUrl { get; set; } = "https://api.heigit.org/pelias/v1";
 }
 
 public sealed class StoreLocationOptions

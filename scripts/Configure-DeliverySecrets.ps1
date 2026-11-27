@@ -85,7 +85,7 @@ $secrets | Add-Member -MemberType NoteProperty -Name Lalamove -Value ([pscustomo
 
 $secrets | Add-Member -MemberType NoteProperty -Name OpenRouteService -Value ([pscustomobject]@{
     ApiKey = $openRouteServiceKey
-    BaseUrl = "https://api.openrouteservice.org"
+    BaseUrl = "https://api.heigit.org/pelias/v1"
 }) -Force
 
 $secrets | Add-Member -MemberType NoteProperty -Name CuaHang -Value ([pscustomobject]@{

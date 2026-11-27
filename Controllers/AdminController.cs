@@ -359,6 +359,7 @@ public sealed class AdminController : Controller
     {
         var order = await _db.DonHangs
             .Include(item => item.VanChuyen)
+            .Include(item => item.ThanhToan)
             .FirstOrDefaultAsync(item => item.MaDon == orderId, cancellationToken);
         if (order is null)
         {
@@ -538,34 +539,29 @@ public sealed class AdminController : Controller
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> CompleteSimulatedDelivery(int orderId, CancellationToken cancellationToken)
     {
-        var updatedCount = await _db.DonHangs
-            .Where(order =>
-                order.MaDon == orderId &&
-                (order.TrangThai == "DangGiao" ||
-                 order.TrangThai == "DangChuanBi" ||
-                 order.TrangThai == "ThatBai"))
-            .ExecuteUpdateAsync(
-                setters => setters.SetProperty(order => order.TrangThai, "HoanThanh"),
-                cancellationToken);
-
-        if (updatedCount == 0)
+        var order = await _db.DonHangs
+            .Include(item => item.ThanhToan)
+            .FirstOrDefaultAsync(item => item.MaDon == orderId, cancellationToken);
+        if (order is null)
         {
-            var currentStatus = await _db.DonHangs
-                .Where(order => order.MaDon == orderId)
-                .Select(order => order.TrangThai)
-                .FirstOrDefaultAsync(cancellationToken);
-            if (currentStatus is null)
-            {
-                return NotFound(new { message = "Không tìm thấy đơn hàng." });
-            }
-
-            if (currentStatus != "HoanThanh")
-            {
-                return Conflict(new { message = "Đơn hàng không còn ở trạng thái có thể hoàn tất mô phỏng." });
-            }
+            return NotFound(new { message = "Không tìm thấy đơn hàng." });
         }
 
-        return Ok(new { status = "COMPLETED", statusLabel = "Giao thành công" });
+        if (order.TrangThai is not ("DangGiao" or "DangChuanBi" or "ThatBai" or "HoanThanh"))
+        {
+            return Conflict(new { message = "Đơn hàng không còn ở trạng thái có thể hoàn tất mô phỏng." });
+        }
+
+        order.TrangThai = "HoanThanh";
+        MarkCodPaymentAsPaid(order);
+        await _db.SaveChangesAsync(cancellationToken);
+
+        return Ok(new
+        {
+            status = "COMPLETED",
+            statusLabel = "Giao thành công",
+            isPaid = order.ThanhToan?.TrangThai == "DaTT"
+        });
     }
 
     [HttpPost("api/orders/{orderId:int}/delivery/refresh")]
@@ -589,11 +585,18 @@ public sealed class AdminController : Controller
 
         if (delivery.TrangThai is "HoanThanh" or "Huy")
         {
+            if (delivery.TrangThai == "HoanThanh")
+            {
+                MarkCodPaymentAsPaid(order);
+            }
+
+            await _db.SaveChangesAsync(cancellationToken);
             return Ok(new
             {
                 status = MapOrderStatus(order.TrangThai),
                 statusLabel = GetOrderStatusLabel(order.TrangThai),
-                deliveryStatus = GetDeliveryStatusLabel(delivery.TrangThai)
+                deliveryStatus = GetDeliveryStatusLabel(delivery.TrangThai),
+                isPaid = order.ThanhToan?.TrangThai == "DaTT"
             });
         }
 
@@ -632,19 +635,13 @@ public sealed class AdminController : Controller
             delivery.SdttaiXe = NormalizeDriverPhone(currentStatus.DriverPhone);
         }
 
-        if (currentStatus.Status == "COMPLETED" &&
-            order.ThanhToan is { PhuongThuc: "COD", TrangThai: "ChuaTT" } payment)
-        {
-            payment.TrangThai = "DaTT";
-            payment.ThoiGianTt = DateTime.Now;
-        }
-
         await _db.SaveChangesAsync(cancellationToken);
         return Ok(new
         {
             status = MapOrderStatus(order.TrangThai),
             statusLabel = GetOrderStatusLabel(order.TrangThai),
-            deliveryStatus = GetDeliveryStatusLabel(delivery.TrangThai)
+            deliveryStatus = GetDeliveryStatusLabel(delivery.TrangThai),
+            isPaid = order.ThanhToan?.TrangThai == "DaTT"
         });
     }
 
@@ -1135,6 +1132,18 @@ public sealed class AdminController : Controller
             default:
                 throw new DeliveryPricingException(
                     "Lalamove trả về trạng thái chuyến giao hàng không được hỗ trợ.");
+        }
+
+        MarkCodPaymentAsPaid(order);
+    }
+
+    private static void MarkCodPaymentAsPaid(DonHang order)
+    {
+        if (order.TrangThai == "HoanThanh" &&
+            order.ThanhToan is { PhuongThuc: "COD", TrangThai: "ChuaTT" } payment)
+        {
+            payment.TrangThai = "DaTT";
+            payment.ThoiGianTt = DateTime.Now;
         }
     }
 

@@ -13,6 +13,7 @@ public sealed class DeliveryPricingService
     private const string QuotationPath = "/v3/quotations";
     private readonly HttpClient _httpClient;
     private readonly IMemoryCache _cache;
+    private readonly ILogger<DeliveryPricingService> _logger;
     private readonly LalamoveOptions _lalamove;
     private readonly OpenRouteServiceOptions _openRouteService;
     private readonly StoreLocationOptions _store;
@@ -20,12 +21,14 @@ public sealed class DeliveryPricingService
     public DeliveryPricingService(
         HttpClient httpClient,
         IMemoryCache cache,
+        ILogger<DeliveryPricingService> logger,
         IOptions<LalamoveOptions> lalamove,
         IOptions<OpenRouteServiceOptions> openRouteService,
         IOptions<StoreLocationOptions> store)
     {
         _httpClient = httpClient;
         _cache = cache;
+        _logger = logger;
         _lalamove = lalamove.Value;
         _openRouteService = openRouteService.Value;
         _store = store.Value;
@@ -74,9 +77,11 @@ public sealed class DeliveryPricingService
                     cancellationToken));
         }
 
-        using var document = await JsonDocument.ParseAsync(
-            await response.Content.ReadAsStreamAsync(cancellationToken),
-            cancellationToken: cancellationToken);
+        using var document = await ParseResponseJsonAsync(
+            response,
+            "Lalamove",
+            "delivery quotation",
+            cancellationToken);
         var data = GetRequiredProperty(document.RootElement, "data");
         var priceBreakdown = GetRequiredProperty(data, "priceBreakdown");
         var totalText = GetRequiredString(priceBreakdown, "total");
@@ -242,9 +247,11 @@ public sealed class DeliveryPricingService
                     cancellationToken));
         }
 
-        using var quotationDocument = await JsonDocument.ParseAsync(
-            await quotationResponse.Content.ReadAsStreamAsync(cancellationToken),
-            cancellationToken: cancellationToken);
+        using var quotationDocument = await ParseResponseJsonAsync(
+            quotationResponse,
+            "Lalamove",
+            "order quotation",
+            cancellationToken);
         var quotation = GetRequiredProperty(quotationDocument.RootElement, "data");
         var quotationId = GetRequiredScalarText(quotation, "quotationId");
         var stopIds = GetRequiredProperty(quotation, "stops");
@@ -294,9 +301,11 @@ public sealed class DeliveryPricingService
                     cancellationToken));
         }
 
-        using var orderDocument = await JsonDocument.ParseAsync(
-            await orderResponse.Content.ReadAsStreamAsync(cancellationToken),
-            cancellationToken: cancellationToken);
+        using var orderDocument = await ParseResponseJsonAsync(
+            orderResponse,
+            "Lalamove",
+            "order creation",
+            cancellationToken);
         return ReadDispatchResult(orderDocument.RootElement);
     }
 
@@ -323,9 +332,11 @@ public sealed class DeliveryPricingService
                     cancellationToken));
         }
 
-        using var document = await JsonDocument.ParseAsync(
-            await response.Content.ReadAsStreamAsync(cancellationToken),
-            cancellationToken: cancellationToken);
+        using var document = await ParseResponseJsonAsync(
+            response,
+            "Lalamove",
+            "delivery status",
+            cancellationToken);
         var data = GetRequiredProperty(document.RootElement, "data");
         return ReadDeliveryStatus(data);
     }
@@ -345,12 +356,20 @@ public sealed class DeliveryPricingService
 
         if (latitude.HasValue && longitude.HasValue)
         {
+            if (string.IsNullOrWhiteSpace(_openRouteService.ApiKey))
+            {
+                throw new DeliveryPricingException(
+                    "Chưa cấu hình OpenRouteService API key để xác thực khu vực giao hàng.");
+            }
+
+            var resolvedGpsAddress = await ReverseGeocodeAsync(
+                latitude.Value,
+                longitude.Value,
+                cancellationToken);
             var gpsAddress = address.Trim();
             if (string.Equals(gpsAddress, "Vị trí hiện tại", StringComparison.OrdinalIgnoreCase))
             {
-                gpsAddress = string.IsNullOrWhiteSpace(_openRouteService.ApiKey)
-                    ? $"GPS {latitude.Value.ToString("F6", CultureInfo.InvariantCulture)}, {longitude.Value.ToString("F6", CultureInfo.InvariantCulture)}"
-                    : await ReverseGeocodeAsync(latitude.Value, longitude.Value, cancellationToken);
+                gpsAddress = resolvedGpsAddress;
             }
 
             return new ResolvedDestination(latitude.Value, longitude.Value, gpsAddress);
@@ -368,7 +387,7 @@ public sealed class DeliveryPricingService
                 "Chưa cấu hình OpenRouteService API key để tìm tọa độ địa chỉ. Chạy scripts\\Configure-OpenRouteServiceSecret.ps1 bằng khóa mới rồi khởi động lại ứng dụng, hoặc chọn Dùng vị trí hiện tại.");
         }
 
-        var searchUrl = $"{_openRouteService.BaseUrl.TrimEnd('/')}/geocode/search" +
+        var searchUrl = $"{_openRouteService.BaseUrl.TrimEnd('/')}/search" +
             $"?text={Uri.EscapeDataString(address.Trim())}&boundary.country=VNM&size=1";
         using var request = new HttpRequestMessage(HttpMethod.Get, searchUrl);
         request.Headers.TryAddWithoutValidation("Authorization", _openRouteService.ApiKey);
@@ -383,9 +402,11 @@ public sealed class DeliveryPricingService
                     cancellationToken));
         }
 
-        using var document = await JsonDocument.ParseAsync(
-            await response.Content.ReadAsStreamAsync(cancellationToken),
-            cancellationToken: cancellationToken);
+        using var document = await ParseResponseJsonAsync(
+            response,
+            "OpenRouteService",
+            "forward geocoding",
+            cancellationToken);
         if (!document.RootElement.TryGetProperty("features", out var features) ||
             features.ValueKind != JsonValueKind.Array ||
             features.GetArrayLength() == 0)
@@ -394,6 +415,8 @@ public sealed class DeliveryPricingService
         }
 
         var feature = features[0];
+        var properties = GetRequiredProperty(feature, "properties");
+        EnsureCurrentHoChiMinhRegion(properties);
         var coordinates = GetRequiredProperty(GetRequiredProperty(feature, "geometry"), "coordinates");
         if (coordinates.ValueKind != JsonValueKind.Array || coordinates.GetArrayLength() < 2 ||
             coordinates[0].ValueKind != JsonValueKind.Number ||
@@ -405,7 +428,7 @@ public sealed class DeliveryPricingService
         var longitudeValue = coordinates[0].GetDouble();
         var latitudeValue = coordinates[1].GetDouble();
         var resolvedAddress = TryGetString(
-            GetRequiredProperty(feature, "properties"),
+            properties,
             "label",
             out var label)
             ? label
@@ -419,7 +442,7 @@ public sealed class DeliveryPricingService
         double longitude,
         CancellationToken cancellationToken)
     {
-        var reverseUrl = $"{_openRouteService.BaseUrl.TrimEnd('/')}/geocode/reverse" +
+        var reverseUrl = $"{_openRouteService.BaseUrl.TrimEnd('/')}/reverse" +
             $"?point.lat={latitude.ToString(CultureInfo.InvariantCulture)}" +
             $"&point.lon={longitude.ToString(CultureInfo.InvariantCulture)}&size=1";
         using var request = new HttpRequestMessage(HttpMethod.Get, reverseUrl);
@@ -435,21 +458,51 @@ public sealed class DeliveryPricingService
                     cancellationToken));
         }
 
-        using var document = await JsonDocument.ParseAsync(
-            await response.Content.ReadAsStreamAsync(cancellationToken),
-            cancellationToken: cancellationToken);
+        using var document = await ParseResponseJsonAsync(
+            response,
+            "OpenRouteService",
+            "reverse geocoding",
+            cancellationToken);
         if (!document.RootElement.TryGetProperty("features", out var features) ||
             features.ValueKind != JsonValueKind.Array ||
-            features.GetArrayLength() == 0 ||
-            !TryGetString(
-                GetRequiredProperty(features[0], "properties"),
-                "label",
-                out var label))
+            features.GetArrayLength() == 0)
+        {
+            throw new DeliveryPricingException("Không tìm thấy địa chỉ cho vị trí GPS đã chọn.");
+        }
+
+        var properties = GetRequiredProperty(features[0], "properties");
+        EnsureCurrentHoChiMinhRegion(properties);
+        if (!TryGetString(properties, "label", out var label))
         {
             throw new DeliveryPricingException("Không tìm thấy địa chỉ cho vị trí GPS đã chọn.");
         }
 
         return label;
+    }
+
+    private static void EnsureCurrentHoChiMinhRegion(JsonElement properties)
+    {
+        if (!TryGetString(properties, "region", out var region))
+        {
+            throw new DeliveryPricingException(
+                "Không xác định được tỉnh/thành phố của địa chỉ. Vui lòng nhập địa chỉ cụ thể hơn.");
+        }
+
+        var normalizedRegion = new string(
+            region.Replace('đ', 'd').Replace('Đ', 'D')
+                .Normalize(NormalizationForm.FormD)
+                .Where(character =>
+                    CharUnicodeInfo.GetUnicodeCategory(character) != UnicodeCategory.NonSpacingMark &&
+                    char.IsLetterOrDigit(character))
+                .Select(char.ToLowerInvariant)
+                .ToArray());
+        if (!normalizedRegion.Contains("hochiminh", StringComparison.Ordinal) &&
+            !normalizedRegion.Contains("binhduong", StringComparison.Ordinal) &&
+            !normalizedRegion.Contains("bariavungtau", StringComparison.Ordinal))
+        {
+            throw new DeliveryPricingException(
+                "Hiện chỉ nhận giao hàng trong địa giới TP.HCM hiện nay, bao gồm khu vực Bình Dương và Bà Rịa - Vũng Tàu cũ.");
+        }
     }
 
     private HttpRequestMessage CreateSignedRequest(HttpMethod method, string path, string body)
@@ -476,6 +529,31 @@ public sealed class DeliveryPricingService
         request.Headers.TryAddWithoutValidation("Market", _lalamove.Market);
         request.Headers.TryAddWithoutValidation("Request-ID", Guid.NewGuid().ToString());
         return request;
+    }
+
+    private async Task<JsonDocument> ParseResponseJsonAsync(
+        HttpResponseMessage response,
+        string provider,
+        string operation,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await JsonDocument.ParseAsync(
+                await response.Content.ReadAsStreamAsync(cancellationToken),
+                cancellationToken: cancellationToken);
+        }
+        catch (JsonException exception)
+        {
+            _logger.LogError(
+                exception,
+                "{Provider} returned invalid JSON during {Operation} (HTTP {StatusCode}, content type {ContentType}).",
+                provider,
+                operation,
+                (int)response.StatusCode,
+                response.Content.Headers.ContentType?.MediaType ?? "unknown");
+            throw;
+        }
     }
 
     private void ValidateConfiguration()

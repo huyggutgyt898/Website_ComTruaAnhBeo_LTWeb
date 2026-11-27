@@ -44,7 +44,7 @@ if (Test-Path -LiteralPath $secretsPath) {
 
 $secrets | Add-Member -MemberType NoteProperty -Name OpenRouteService -Value ([pscustomobject]@{
     ApiKey = $apiKey
-    BaseUrl = "https://api.openrouteservice.org"
+    BaseUrl = "https://api.heigit.org/pelias/v1"
 }) -Force
 
 $json = ConvertTo-Json -InputObject $secrets -Depth 20
